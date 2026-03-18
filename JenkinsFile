@@ -83,7 +83,12 @@ pipeline {
             echo "❌ BUILD FAILED — Check logs above"
         }
         always {
-            cleanWs()
+             cleanWs(
+            cleanWhenFailure: true,
+            cleanWhenSuccess: true,
+            deleteDirs: true,
+            notFailBuild: true    
+        )
             echo "Pipeline Finished"
         }
     }
