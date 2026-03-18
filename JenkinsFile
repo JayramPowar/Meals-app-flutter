@@ -1,0 +1,183 @@
+pipeline {
+    agent any
+
+    // ─── Environment Variables ────────────────────────────────────────────────
+    environment {
+        FLUTTER_HOME        = 'C:\\flutter'
+        ANDROID_HOME        = 'C:\\android-sdk'
+        ANDROID_SDK_ROOT    = 'C:\\android-sdk'
+        PATH                = "C:\\flutter\\bin;C:\\android-sdk\\platform-tools;C:\\android-sdk\\cmdline-tools\\latest\\bin;${env.PATH}"
+
+        // Jenkins stored credentials
+        KEY_STORE_FILE      = credentials('android-keystore')
+        KEY_STORE_PASSWORD  = credentials('keystore-password')
+        KEY_ALIAS           = credentials('key-alias')
+        KEY_PASSWORD        = credentials('key-password')
+
+        APP_NAME            = 'MyFlutterApp'
+        BUILD_NUMBER_SUFFIX = "${env.BUILD_NUMBER}"
+    }
+
+    // ─── Pipeline Options ─────────────────────────────────────────────────────
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 45, unit: 'MINUTES')
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
+    // ─── Triggers ─────────────────────────────────────────────────────────────
+    triggers {
+        pollSCM('H/5 * * * *')
+    }
+
+    stages {
+
+        // 1. Clean Workspace
+        stage('Cleanup') {
+            steps {
+                cleanWs()
+            }
+        }
+
+        // 2. Checkout Code
+        stage('Checkout') {
+            steps {
+                git branch: 'main',
+                    credentialsId: 'git-credentials',
+                    url: 'https://github.com/your-org/your-flutter-app.git'
+                echo "Code checked out — Build #${BUILD_NUMBER_SUFFIX}"
+            }
+        }
+
+        // 3. Flutter Doctor
+        stage('Flutter Doctor') {
+            steps {
+                bat '''
+                    flutter --version
+                    flutter doctor -v
+                '''
+            }
+        }
+
+        // 4. Get Dependencies
+        stage('Get Dependencies') {
+            steps {
+                bat 'flutter pub get'
+            }
+        }
+
+        // 5. Code Analysis (parallel)
+        stage('Code Analysis') {
+            parallel {
+
+                stage('Lint') {
+                    steps {
+                        bat 'flutter analyze --no-fatal-infos'
+                    }
+                }
+
+                stage('Format Check') {
+                    steps {
+                        bat 'dart format --output=none --set-exit-if-changed .'
+                    }
+                }
+
+            }
+        }
+
+        // 6. Run Tests with Coverage
+        stage('Run Tests') {
+            steps {
+                bat '''
+                    flutter test --coverage --machine > test-results.json
+                '''
+                bat '''
+                    dart pub global activate junitreport
+                    dart pub global run junitreport:tojunit --input test-results.json --output test-results.xml
+                '''
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: 'test-results.xml'
+                    publishHTML([
+                        allowMissing: true,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'coverage/lcov-report',
+                        reportFiles: 'index.html',
+                        reportName: 'Coverage Report'
+                    ])
+                }
+            }
+        }
+
+        // 7. Build Debug APK — feature branches only
+        stage('Build Debug APK') {
+            when {
+                not { branch 'main' }
+            }
+            steps {
+                bat "flutter build apk --debug --build-number=%BUILD_NUMBER_SUFFIX%"
+                archiveArtifacts artifacts: 'build\\app\\outputs\\flutter-apk\\app-debug.apk',
+                                  fingerprint: true
+            }
+        }
+
+        // 8. Build Release APK — main branch only
+        stage('Build Release APK') {
+            when {
+                branch 'main'
+            }
+            steps {
+                bat "flutter build apk --release --build-number=%BUILD_NUMBER_SUFFIX% --dart-define=ENV=production"
+
+                // Sign the APK
+                bat '''
+                    C:\\android-sdk\\build-tools\\34.0.0\\apksigner.bat sign ^
+                        --ks "%KEY_STORE_FILE%" ^
+                        --ks-pass pass:%KEY_STORE_PASSWORD% ^
+                        --ks-key-alias %KEY_ALIAS% ^
+                        --key-pass pass:%KEY_PASSWORD% ^
+                        --out build\\app\\outputs\\flutter-apk\\app-release-signed.apk ^
+                        build\\app\\outputs\\flutter-apk\\app-release.apk
+                '''
+
+                archiveArtifacts artifacts: 'build\\app\\outputs\\flutter-apk\\app-release-signed.apk',
+                                  fingerprint: true
+            }
+        }
+
+        // 9. Build App Bundle — main branch only
+        stage('Build App Bundle') {
+            when {
+                branch 'main'
+            }
+            steps {
+                bat "flutter build appbundle --release --build-number=%BUILD_NUMBER_SUFFIX%"
+                archiveArtifacts artifacts: 'build\\app\\outputs\\bundle\\release\\app-release.aab',
+                                  fingerprint: true
+            }
+        }
+
+    }
+
+    // ─── Post Actions ─────────────────────────────────────────────────────────
+    post {
+        success {
+            echo "BUILD SUCCEEDED — ${APP_NAME} #${BUILD_NUMBER_SUFFIX}"
+        }
+        failure {
+            echo "BUILD FAILED — ${APP_NAME} #${BUILD_NUMBER_SUFFIX}"
+            // slackSend channel: '#builds', color: 'danger',
+            //     message: "Flutter build #${BUILD_NUMBER_SUFFIX} failed!"
+        }
+        unstable {
+            echo "BUILD UNSTABLE — Some tests may have failed"
+        }
+        always {
+            cleanWs()
+            echo "Pipeline complete"
+        }
+    }
+}
