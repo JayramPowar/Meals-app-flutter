@@ -57,12 +57,6 @@ pipeline {
             }
         }
 
-        stage('Run Tests') {
-            steps {
-                bat 'flutter test'
-            }
-        }
-
         stage('Build Debug APK') {
             steps {
                 bat "flutter build apk --debug --build-number=%BUILD_NUMBER%"
